@@ -159,6 +159,65 @@ def test_outer_iterations_bound_waypoints_and_restore_pose_defaults(batched: boo
         planner.destroy()
 
 
+def test_path_cost_deadband_and_limit_activation_restore_after_call() -> None:
+    """Per-call path deadband and bound activation solve, then leave the solver as configured."""
+    config = MotionPlannerCfg.create(
+        robot="franka.yml",
+        num_ik_seeds=16,
+        num_trajopt_seeds=2,
+        use_cuda_graph=True,
+    )
+    planner = MotionPlanner(config)
+    try:
+        assert planner.warmup(enable_graph=False, num_warmup_iterations=1)
+        solver = planner.trajopt_solver
+        activations = [
+            cost.config.activation_distance
+            for rollout in solver.core.optimizer_rollouts
+            for cost in rollout.get_cost_component_by_name("cspace")
+        ]
+        pose_costs = [
+            cost
+            for rollout in solver.get_all_rollout_instances()
+            + list(solver.additional_metrics_rollouts.values())
+            for cost in rollout.get_cost_component_by_name("tool_pose")
+            if cost is not None
+        ]
+        activation_before = [a.clone() for a in activations]
+        tolerance_before = [c._pose_tolerance.clone() for c in pose_costs]
+        apply_before = [c._apply_tolerance_to_cost.clone() for c in pose_costs]
+        start = JointState.from_position(
+            planner.default_joint_state.position.view(1, -1), joint_names=planner.joint_names
+        )
+        target = start.clone()
+        target.position[:, 0] += 0.04
+        terminal = planner.compute_kinematics(target).tool_poses.as_goal()
+        waypoints = GoalToolPose(
+            terminal.tool_frames,
+            terminal.position.repeat(1, 3, 1, 1, 1),
+            terminal.quaternion.repeat(1, 3, 1, 1, 1),
+        )
+        result = planner.plan_pose_waypoints(
+            waypoints,
+            start,
+            path_tolerance=(0.01, 0.05),
+            final_tolerance=(0.005, 0.05),
+            max_attempts=1,
+            path_cost_deadband=0.5,
+            position_limit_activation=0.02,
+        )
+        assert result is not None and result.success.any()
+        for value, before in zip(activations, activation_before):
+            assert torch.equal(value, before)
+        for cost, tolerance, apply in zip(pose_costs, tolerance_before, apply_before):
+            assert torch.equal(cost._pose_tolerance, tolerance)
+            assert torch.equal(cost._apply_tolerance_to_cost, apply)
+        ordinary = planner.plan_pose(terminal, start, max_attempts=1, finetune_attempts=0)
+        assert ordinary is not None and ordinary.success.all()
+    finally:
+        planner.destroy()
+
+
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("num_knots,count", [(16, 32), (64, 256)])
 def test_normal_warmup_initializes_waypoint_graph_dependencies(

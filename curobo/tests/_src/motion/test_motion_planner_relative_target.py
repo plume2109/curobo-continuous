@@ -286,3 +286,89 @@ def test_motion_planner_updates_relative_and_velocity_criteria(planner_type) -> 
     planner.trajopt_solver.update_tool_velocity_limit_criteria.assert_called_once_with(
         velocity_criteria
     )
+
+
+@pytest.mark.parametrize(
+    ("planner_type", "module"),
+    [(MotionPlanner, motion_planner_module), (BatchMotionPlanner, motion_planner_batch_module)],
+)
+def test_public_waypoint_api_forwards_relative_target(
+    planner_type, module, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both public waypoint planners pass the relative target to the shared implementation."""
+    planner = object.__new__(planner_type)
+    planner._destroyed = True
+    plan = Mock(return_value=object())
+    monkeypatch.setattr(module, "_plan_pose_waypoints", plan)
+    target = _relative_target()
+
+    planner.plan_pose_waypoints(
+        SimpleNamespace(),
+        _joint_state(),
+        path_tolerance=(0.01, 0.1),
+        final_tolerance=(0.01, 0.1),
+        tool_relative_transform_target=target,
+    )
+
+    assert plan.call_args.kwargs["tool_relative_transform_target"] is target
+
+
+def test_waypoint_planning_forwards_relative_target_to_ik_and_trajopt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Terminal IK and the path solve both receive the relative target."""
+    num_seeds = 2
+    target = _relative_target()
+    state = _joint_state()
+    reference = motion_planner_module.GoalToolPose(
+        ["reference"],
+        torch.zeros(1, 3, 1, 1, 3),
+        torch.tensor([1.0, 0.0, 0.0, 0.0]).view(1, 1, 1, 1, 4).repeat(1, 3, 1, 1, 1),
+    )
+    ik_solve = Mock(return_value=_ik_result(1, num_seeds))
+    trajopt_solve = Mock(return_value=_traj_result(1, True))
+    planner = SimpleNamespace(
+        config=SimpleNamespace(enable_trajopt=True),
+        ik_solver=SimpleNamespace(solve_pose=ik_solve),
+        trajopt_solver=SimpleNamespace(
+            config=SimpleNamespace(num_seeds=num_seeds, initial_check_interval=50),
+            action_dim=2,
+            action_horizon=3,
+            joint_names=None,
+            solve_pose=trajopt_solve,
+            spline_layout=SimpleNamespace(waypoint_indices=lambda count: list(range(count))),
+        ),
+        compute_kinematics=lambda joint_state: SimpleNamespace(
+            tool_poses=SimpleNamespace(
+                position=torch.zeros(num_seeds, 1, 3),
+                quaternion=torch.tensor([1.0, 0.0, 0.0, 0.0]).repeat(num_seeds, 1, 1),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        motion_planner_module,
+        "_prepare_waypoint_problem",
+        lambda *args: (state, reference),
+    )
+    monkeypatch.setattr(
+        motion_planner_module,
+        "_fit_linear_seed_trajectories",
+        lambda *args, **kwargs: torch.zeros(1, num_seeds, 3, 2),
+    )
+
+    result = motion_planner_module._plan_pose_waypoints(
+        planner,
+        reference,
+        state,
+        path_tolerance=(0.01, 0.1),
+        final_tolerance=(0.01, 0.1),
+        max_attempts=1,
+        finetune_attempts=1,
+        outer_iterations=1,
+        track_orientation=True,
+        tool_relative_transform_target=target,
+    )
+
+    assert result is not None
+    assert ik_solve.call_args.kwargs["tool_relative_transform_target"] is target
+    assert trajopt_solve.call_args.kwargs["tool_relative_transform_target"] is target

@@ -513,3 +513,39 @@ class TestRobotCostManagerGetCostComponents:
     def test_has_cost_false_for_missing(self, cuda_device_cfg):
         manager = RobotCostManager(device_cfg=cuda_device_cfg)
         assert manager.has_cost("nonexistent") is False
+
+
+class TestRobotCostManagerStreamEvents:
+    def test_skipped_cost_after_graph_capture(
+        self, cuda_device_cfg, franka_transition_model, sample_robot_state, sample_goal_registry
+    ):
+        """A cost evaluated only inside a CUDA graph capture can be skipped by a later eager call."""
+        config = RobotCostManagerCfg(
+            cspace_cfg=CSpaceCostCfg(
+                weight=[1.0, 1.0, 1.0, 1.0, 1.0],
+                device_cfg=cuda_device_cfg,
+                activation_distance=[0.0, 0.0, 0.0, 0.0, 0.0],
+                cost_type=CSpaceCostType.STATE,
+            ),
+            start_cspace_dist_cfg=CSpaceDistCostCfg(weight=1.0, device_cfg=cuda_device_cfg),
+        )
+        manager = RobotCostManager(device_cfg=cuda_device_cfg)
+        manager.initialize_from_config(config, franka_transition_model)
+
+        stream = torch.cuda.Stream(device=cuda_device_cfg.device)
+        stream.wait_stream(torch.cuda.current_stream(device=cuda_device_cfg.device))
+        with torch.cuda.stream(stream):
+            manager.compute_costs(sample_robot_state, goal=sample_goal_registry)
+        torch.cuda.current_stream(device=cuda_device_cfg.device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            manager.compute_costs(sample_robot_state, goal=sample_goal_registry)
+        torch.cuda.synchronize(cuda_device_cfg.device)
+
+        manager.disable_cost_component("cspace")
+        result = manager.compute_costs(sample_robot_state, goal=sample_goal_registry)
+        torch.cuda.synchronize(cuda_device_cfg.device)
+
+        assert "cspace" not in result.names
+        graph.replay()
+        torch.cuda.synchronize(cuda_device_cfg.device)
