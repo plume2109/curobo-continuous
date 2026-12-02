@@ -487,6 +487,7 @@ class IKSolver:
         run_optimizer: bool = True,
         tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
         use_specialized_result_processor: bool = True,
+        goal_state: Optional[JointState] = None,
     ) -> IKSolverResult:
         goal_tool_poses = goal_tool_poses.reorder_links(self.kinematics.tool_frames)
         total_timer = CudaEventTimer().start()
@@ -503,6 +504,7 @@ class IKSolver:
             goal_tool_poses=goal_tool_poses,
             current_state=current_state,
             tool_relative_transform_target=tool_relative_transform_target,
+            goal_state=goal_state,
         )
 
         coord_position_seed = self.prepare_action_seeds(
@@ -856,8 +858,13 @@ class IKSolver:
         return_seeds: int = 1,
         run_optimizer: bool = True,
         tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
+        goal_state: Optional[JointState] = None,
     ) -> IKSolverResult:
-        """Solve IK for target tool poses and return ranked solutions."""
+        """Solve IK for target tool poses and return ranked solutions.
+
+        ``goal_state`` (``[batch, dof]``) is the c-space target of the cspace cost: it only
+        acts while that target is enabled (see ``MotionPlanner.set_posture_target``).
+        """
         return self._solve_pose(
             goal_tool_poses=goal_tool_poses,
             current_state=current_state,
@@ -866,6 +873,7 @@ class IKSolver:
             run_optimizer=run_optimizer,
             tool_relative_transform_target=tool_relative_transform_target,
             use_specialized_result_processor=True,
+            goal_state=goal_state,
         )
 
     @record_function_if_profiling("ik_solver/solve_goalset")
@@ -912,6 +920,7 @@ class IKSolver:
         run_optimizer: bool = True,
         tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
         use_specialized_result_processor: bool = True,
+        goal_state: Optional[JointState] = None,
     ) -> IKSolverResult:
         """Solve IK with explicit internal result-processor selection.
 
@@ -926,6 +935,7 @@ class IKSolver:
                 problem; otherwise provide one group per problem.
             use_specialized_result_processor: Use the Warp CUDA-graph result
                 selector instead of the lightweight Torch selector.
+            goal_state: Optional c-space target ``[batch, dof]`` of the cspace cost.
 
         Returns:
             IKSolverResult with solutions ranked by cost.
@@ -971,6 +981,15 @@ class IKSolver:
                 batch_size,
                 max_batch,
             )
+            if goal_state is not None:
+                goal_state = goal_state.clone()
+                goal_state.position = torch.cat(
+                    [
+                        goal_state.position,
+                        goal_state.position[:1].expand(max_batch - batch_size, -1),
+                    ],
+                    dim=0,
+                )
         batch_size = max_batch
 
         if batch_size == 1:
@@ -1030,12 +1049,30 @@ class IKSolver:
             run_optimizer=run_optimizer,
             tool_relative_transform_target=tool_relative_transform_target,
             use_specialized_result_processor=use_specialized_result_processor,
+            goal_state=goal_state,
         )
         result.solve_time += seed_solve_time
         result.total_time = timer.stop()
 
         if needs_pad:
             result = _slice_batch_result(result, actual_batch_size)
+        mask = getattr(self, "posture_dof_mask", None)
+        if mask is not None and goal_state is not None:
+            # Held joints (MotionPlanner.set_posture_target) take their target exactly: they
+            # only move switched-off tool frames, so the solved tool poses are unchanged. The
+            # success flags were computed before: a held arm put back into a collision is
+            # caught by the TrajOpt that starts from these solutions, not here.
+            held = goal_state.position[: result.solution.shape[0]].view(
+                result.solution.shape[0], 1, -1)
+            result.solution = torch.where(mask.view(1, 1, -1), held, result.solution)
+            js = result.js_solution
+            if js is not None:
+                # js_solution is the full joint state (locked joints included), by name.
+                names = list(js.joint_names)
+                idx = [names.index(n) for n in self.joint_names]
+                position = js.position.clone()
+                position[..., idx] = result.solution.view(*position.shape[:-1], len(idx))
+                js.position = position
         return result
 
     @record_function_if_profiling("ik_solver/update_world")

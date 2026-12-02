@@ -391,8 +391,15 @@ class TrajOptSolver:
         path_tolerance: Optional[Tuple[float, float]],
         final_tolerance: Optional[Tuple[float, float]],
         track_orientation: bool,
+        path_cost_deadband: float = 0.0,
+        position_limit_activation: Optional[float] = None,
     ) -> Iterator[None]:
-        """Update existing device criteria for one call and restore them without recapture."""
+        """Update existing device criteria for one call and restore them without recapture.
+
+        The pose cost of the intermediate samples is zero within ``path_cost_deadband`` times
+        the path tolerance (the final target keeps none), and the optimizer rollouts' joint
+        position bound activation is ``position_limit_activation`` when given.
+        """
         if not enabled:
             yield
             return
@@ -424,10 +431,20 @@ class TrajOptSolver:
             ]
         )
         saved = []
+        limit_saved = []
         rollouts = self.get_all_rollout_instances() + list(
             self.additional_metrics_rollouts.values()
         )
         try:
+            if position_limit_activation is not None:
+                for rollout in self.core.optimizer_rollouts:
+                    for cost in rollout.get_cost_component_by_name("cspace"):
+                        activation = cost.config.activation_distance
+                        # costs can share one tensor: save it once, before any change
+                        if any(activation is saved_tensor for saved_tensor, _ in limit_saved):
+                            continue
+                        limit_saved.append((activation, activation.clone()))
+                        activation[0] = position_limit_activation
             for rollout in rollouts:
                 for cost in rollout.get_cost_component_by_name("tool_pose"):
                     if cost is None:
@@ -453,10 +470,13 @@ class TrajOptSolver:
                     criteria.terminal_tolerance.copy_(final_deadband)
                     criteria.enforce_path_tolerance.fill_(1.0)
                     criteria.enforce_terminal_tolerance.fill_(1.0)
-                    cost._apply_tolerance_to_cost.zero_()
+                    cost._apply_tolerance_to_cost.fill_(path_cost_deadband)
                     cost._refresh_pose_metric_buffers()
+                    cost._pose_tolerance[: cost.num_links].zero_()
             yield
         finally:
+            for activation, value in limit_saved:
+                activation.copy_(value)
             for cost, original, cost_deadband in saved:
                 for name, value in original.items():
                     getattr(cost._stacked_tool_pose_criteria, name).copy_(value)
@@ -1271,6 +1291,8 @@ class TrajOptSolver:
         track_orientation: bool = True,
         path_tolerance: Optional[Tuple[float, float]] = None,
         final_tolerance: Optional[Tuple[float, float]] = None,
+        path_cost_deadband: float = 0.0,
+        position_limit_activation: Optional[float] = None,
     ) -> TrajOptSolverResult:
         """Solve trajectory optimization for target tool poses in Cartesian space.
 
@@ -1330,6 +1352,13 @@ class TrajOptSolver:
                 and shortest rotation radians, shared across samples and tool links.
             final_tolerance: Required when tracking: endpoint position meters and
                 shortest rotation radians. Both tolerance pairs must be positive.
+            path_cost_deadband: When tracking, the fraction of ``path_tolerance`` inside
+                which the intermediate samples' pose cost is zero, so the optimizer trades
+                path accuracy within that band for the other costs (joint limits). The final
+                target keeps no deadband. ``0`` pulls every sample onto the reference.
+            position_limit_activation: When tracking, the optimizer's joint-position bound
+                activation (fraction of each joint's range) for this call, restored after it.
+                ``None`` keeps the configured one. Validation always uses the exact limits.
 
         Returns:
             :class:`TrajOptSolverResult` containing the best trajectories ranked by
@@ -1455,7 +1484,8 @@ class TrajOptSolver:
         )
 
         with self._waypoint_tracking(
-            track_intermediate, path_tolerance, final_tolerance, track_orientation
+            track_intermediate, path_tolerance, final_tolerance, track_orientation,
+            path_cost_deadband, position_limit_activation,
         ):
             result = self._solve_impl(
                 current_state=current_state,

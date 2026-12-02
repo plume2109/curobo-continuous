@@ -77,6 +77,13 @@ class ToolPoseCost(BaseCost):
             dtype=torch.uint8,
             device=self.device_cfg.device,
         )
+        # Per-link switch applied on top of the criteria, so a criteria rewrite (e.g. waypoint
+        # tracking) cannot re-enable a link that was switched off.
+        self._link_enabled = torch.ones(
+            (self.num_links,),
+            dtype=self.device_cfg.dtype,
+            device=self.device_cfg.device,
+        )
         self._refresh_pose_metric_buffers()
 
     def setup_batch_tensors(self, batch_size: int, horizon: int, **kwargs):
@@ -215,6 +222,16 @@ class ToolPoseCost(BaseCost):
         )
         self._refresh_pose_metric_buffers()
 
+    def set_link_enabled(self, enabled: torch.Tensor) -> None:
+        """Switch whole links on (1) or off (0), ``[num_links]`` in ``tool_frames`` order.
+
+        A switched-off link has no pose cost, no gradient, zero reported pose error and no
+        tolerance check, terminal and path alike, whatever its criteria say. In place: no
+        CUDA-graph recapture.
+        """
+        self._link_enabled.copy_(enabled.view(self.num_links))
+        self._refresh_pose_metric_buffers()
+
     def get_path_feasibility(
         self,
         position_error: torch.Tensor,
@@ -233,7 +250,7 @@ class ToolPoseCost(BaseCost):
             terminal.unsqueeze(-1),
             criteria.enforce_terminal_tolerance.view(1, 1, -1),
             criteria.enforce_path_tolerance.view(1, 1, -1),
-        )
+        ) * self._link_enabled.view(1, 1, -1)
         finite = torch.isfinite(current_tool_poses.position).all(dim=-1)
         finite = finite & torch.isfinite(current_tool_poses.quaternion).all(dim=-1)
         finite = finite & (current_tool_poses.quaternion.square().sum(dim=-1) > 0.0)
@@ -313,6 +330,9 @@ class ToolPoseCost(BaseCost):
                 ),
             )
         )
+        link_scale = self._link_enabled.repeat(2).view(-1, 1, 1)
+        position_metric = position_metric * link_scale
+        rotation_metric = rotation_metric * link_scale
         self._position_metric.copy_(position_metric)
         self._rotation_metric.copy_(rotation_metric)
         self._pose_tolerance.copy_(

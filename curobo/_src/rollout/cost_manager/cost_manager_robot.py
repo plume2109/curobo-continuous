@@ -57,6 +57,7 @@ class RobotCostManager:
         self._horizon: Optional[int] = None
         self._costs_streams: Dict[str, Any] = {}
         self._costs_events: Dict[str, Any] = {}
+        self._used_costs_events: Dict[str, Any] = {}
 
     # -- Registry --
 
@@ -256,6 +257,7 @@ class RobotCostManager:
             self.setup_batch_tensors(batch_size, horizon)
         if cost_collection is None:
             cost_collection = CostCollection()
+        self._used_costs_events = {}
 
         # Tool pose
         if self.has_cost("tool_pose") and goal is not None and goal.link_goal_poses is not None:
@@ -360,7 +362,8 @@ class RobotCostManager:
                     )
                     cost_collection.add(cost_value, "scene_collision")
 
-        synchronize_cuda_streams(self._costs_events, self.device_cfg.device)
+        # wait only on the streams this call ran
+        synchronize_cuda_streams(self._used_costs_events, self.device_cfg.device)
         return cost_collection
 
     # -- Compute convergence --
@@ -517,6 +520,8 @@ class RobotCostManager:
     # -- CUDA stream helper --
 
     def _stream_context(self, cost_name: str):
+        if cost_name in self._costs_events:
+            self._used_costs_events[cost_name] = self._costs_events[cost_name]
         return cuda_stream_context(
             cost_name, self._costs_streams, self._costs_events, self.device_cfg.device
         )
