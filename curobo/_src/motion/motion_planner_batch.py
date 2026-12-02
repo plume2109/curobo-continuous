@@ -280,6 +280,9 @@ class BatchMotionPlanner:
         finetune_attempts: int = 1,
         track_orientation: bool = True,
         outer_iterations: int = 4,
+        tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
+        path_cost_deadband: float = 0.0,
+        position_limit_activation: Optional[float] = None,
     ) -> Optional[TrajOptSolverResult]:
         """Plan rest-to-rest Cartesian paths, with meter/radian tolerance pairs.
 
@@ -289,6 +292,9 @@ class BatchMotionPlanner:
         ``track_orientation=False`` ignores waypoint rotations, including the goal.
         ``outer_iterations`` caps initial solve/check passes (default four), with 50
         optimizer iterations per pass by default. Refinement is separate.
+        ``tool_relative_transform_target`` holds one shared target group or one per problem.
+        ``path_cost_deadband`` and ``position_limit_activation``: as
+        :meth:`MotionPlanner.plan_pose_waypoints`.
         """
         return _plan_pose_waypoints(
             self,
@@ -300,6 +306,9 @@ class BatchMotionPlanner:
             finetune_attempts=finetune_attempts,
             track_orientation=track_orientation,
             outer_iterations=outer_iterations,
+            tool_relative_transform_target=tool_relative_transform_target,
+            path_cost_deadband=path_cost_deadband,
+            position_limit_activation=position_limit_activation,
         )
 
     def plan_pose(

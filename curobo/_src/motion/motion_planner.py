@@ -510,6 +510,10 @@ def _plan_pose_waypoints(
     finetune_attempts: int,
     outer_iterations: int,
     track_orientation: bool,
+    tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
+    path_cost_deadband: float = 0.0,
+    position_limit_activation: Optional[float] = None,
+    goal_state: Optional[JointState] = None,
 ) -> Optional[TrajOptSolverResult]:
     """Share terminal-IK initialization and fixed-control path planning across planners."""
     validate_pose_tolerance(path_tolerance)
@@ -530,7 +534,13 @@ def _plan_pose_waypoints(
     total_time = 0.0
     for _ in range(max_attempts):
         with _waypoint_ik_orientation(planner, track_orientation):
-            ik = planner.ik_solver.solve_pose(terminal, current_state=state, return_seeds=seeds)
+            ik = planner.ik_solver.solve_pose(
+                terminal,
+                current_state=state,
+                return_seeds=seeds,
+                tool_relative_transform_target=tool_relative_transform_target,
+                goal_state=goal_state,
+            )
         total_time += ik.total_time
         poses = planner.compute_kinematics(
             JointState.from_position(
@@ -544,6 +554,15 @@ def _plan_pose_waypoints(
             terminal.position[:, 0, :, 0].unsqueeze(1),
             terminal.quaternion[:, 0, :, 0].unsqueeze(1),
         )
+        # A switched-off tool frame (set_tool_frames_enabled) has no target to meet.
+        disabled = getattr(planner, "_tool_frames_disabled", ())
+        if disabled:
+            link_off = torch.tensor(
+                [frame in disabled for frame in reference.tool_frames],
+                device=position_error.device,
+            ).view(1, 1, -1)
+            position_error = position_error.masked_fill(link_off, 0.0)
+            rotation_error = rotation_error.masked_fill(link_off, 0.0)
         valid = ik.success & (position_error <= final_tolerance[0]).all(dim=-1)
         if track_orientation:
             valid = valid & (rotation_error <= final_tolerance[1]).all(dim=-1)
@@ -572,6 +591,10 @@ def _plan_pose_waypoints(
             path_tolerance=path_tolerance,
             final_tolerance=final_tolerance,
             track_orientation=track_orientation,
+            tool_relative_transform_target=tool_relative_transform_target,
+            path_cost_deadband=path_cost_deadband,
+            position_limit_activation=position_limit_activation,
+            goal_state=goal_state,
         )
         result.success &= has_endpoint[:, None]
         result.debug_info["terminal_ik_valid"] = has_endpoint.clone()
@@ -882,6 +905,10 @@ class MotionPlanner:
         finetune_attempts: int = 1,
         track_orientation: bool = True,
         outer_iterations: int = 4,
+        tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
+        path_cost_deadband: float = 0.0,
+        position_limit_activation: Optional[float] = None,
+        goal_state: Optional[JointState] = None,
     ) -> Optional[TrajOptSolverResult]:
         """Follow ordered Cartesian poses with the configured fixed-shape joint-space optimization.
 
@@ -895,6 +922,14 @@ class MotionPlanner:
         ``outer_iterations`` caps initial solve/check passes (default four). Each pass
         uses 50 optimizer iterations by default; success stops continuation early.
         Refinement keeps its separate 25-iteration budget.
+        ``tool_relative_transform_target`` applies the configured relative tool-transform
+        cost to terminal IK and the path solve, as in :meth:`plan_pose`.
+        ``path_cost_deadband`` (fraction of ``path_tolerance``) zeroes the intermediate
+        samples' pose cost inside that band, the final target excepted, and
+        ``position_limit_activation`` overrides the optimizer's joint-position bound
+        activation for this call (see :meth:`TrajOptSolver.solve_pose`).
+        ``goal_state`` is the c-space target of :meth:`set_posture_target`, as in
+        :meth:`plan_pose`.
         """
         return _plan_pose_waypoints(
             self,
@@ -906,6 +941,10 @@ class MotionPlanner:
             finetune_attempts=finetune_attempts,
             track_orientation=track_orientation,
             outer_iterations=outer_iterations,
+            tool_relative_transform_target=tool_relative_transform_target,
+            path_cost_deadband=path_cost_deadband,
+            position_limit_activation=position_limit_activation,
+            goal_state=goal_state,
         )
 
     def plan_pose(
@@ -918,6 +957,7 @@ class MotionPlanner:
         tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
         finetune_attempts: int = 1,
         outer_iterations: int = 2,
+        goal_state: Optional[JointState] = None,
     ) -> Optional[TrajOptSolverResult]:
         """Plan a trajectory to reach target tool poses.
 
@@ -928,6 +968,9 @@ class MotionPlanner:
         ``outer_iterations`` caps initial solve/check passes per optimization, including
         RRT-seeded retries. The default is two passes of 50 optimizer iterations.
         Additional passes stop on success; refinement keeps its separate 25-iteration budget.
+        ``goal_state`` (``[batch, dof]``) is the c-space target of the joints weighted by
+        :meth:`set_posture_target`, for the IK and the TrajOpt alike; it does nothing while no
+        posture target is set.
         """
         if current_state.ndim > 2:
             log_and_raise(f"current_state must be a 2D tensor, got shape: {current_state.shape}")
@@ -942,6 +985,7 @@ class MotionPlanner:
                 tool_relative_transform_target=tool_relative_transform_target,
                 finetune_attempts=finetune_attempts,
                 initial_iters=initial_iters,
+                goal_state=goal_state,
             )
 
         return self._plan_pose_single(
@@ -953,6 +997,7 @@ class MotionPlanner:
             tool_relative_transform_target=tool_relative_transform_target,
             finetune_attempts=finetune_attempts,
             initial_iters=initial_iters,
+            goal_state=goal_state,
         )
 
     def _plan_pose_single(
@@ -965,6 +1010,7 @@ class MotionPlanner:
         tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
         finetune_attempts: int = 1,
         initial_iters: Optional[int] = None,
+        goal_state: Optional[JointState] = None,
     ) -> Optional[TrajOptSolverResult]:
         """Plan one goal, reusing direct-attempt IK once for graph fallback."""
         self._reset_graph_telemetry()
@@ -994,6 +1040,7 @@ class MotionPlanner:
                     return_seeds=num_seeds,
                     current_state=current_state,
                     tool_relative_transform_target=tool_relative_transform_target,
+                    goal_state=goal_state,
                 )
                 total_time += ik_result.total_time
                 solve_time += ik_result.solve_time
@@ -1076,6 +1123,7 @@ class MotionPlanner:
                 time_optimal_iters=time_optimal_iters,
                 finetune_iters=finetune_iters,
                 tool_relative_transform_target=tool_relative_transform_target,
+                goal_state=goal_state,
             )
             total_time += trajopt_result.total_time
             solve_time += trajopt_result.solve_time
@@ -1098,6 +1146,7 @@ class MotionPlanner:
         tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
         finetune_attempts: int = 1,
         initial_iters: Optional[int] = None,
+        goal_state: Optional[JointState] = None,
     ) -> Optional[TrajOptSolverResult]:
         """Goalset planning: IK + TrajOpt, no graph seeding."""
         self._reset_graph_telemetry()
@@ -1109,6 +1158,7 @@ class MotionPlanner:
                 return_seeds=self.trajopt_solver.config.num_seeds,
                 current_state=current_state,
                 tool_relative_transform_target=tool_relative_transform_target,
+                goal_state=goal_state,
             )
             if torch.count_nonzero(ik_result.success) == 0:
                 return None
@@ -1146,6 +1196,7 @@ class MotionPlanner:
                 finetune_attempts=finetune_attempts,
                 initial_iters=initial_iters,
                 tool_relative_transform_target=tool_relative_transform_target,
+                goal_state=goal_state,
             )
             trajopt_result.debug_info["trajectory_source"] = "trajopt"
             trajopt_result.trajectory_source = "trajopt"
@@ -1626,6 +1677,93 @@ class MotionPlanner:
     ) -> None:
         self.ik_solver.update_tool_pose_criteria(tool_pose_criteria)
         self.trajopt_solver.update_tool_pose_criteria(tool_pose_criteria)
+
+    def _ik_and_trajopt_rollouts(self):
+        """Every rollout of the IK and TrajOpt solvers, metrics ones included: the costs a
+        per-call override has to reach. The IK's LM seed solver has no rollouts and is not
+        reached: its seeds still aim at a switched-off frame's pose (give it a harmless one)."""
+        rollouts = []
+        for solver in (self.ik_solver, self.trajopt_solver):
+            rollouts += solver.get_all_rollout_instances(include_optimizer_rollouts=True)
+            rollouts += list(getattr(solver, "additional_metrics_rollouts", {}).values())
+        return rollouts
+
+    def set_tool_frames_enabled(self, enabled: Mapping[str, bool]) -> None:
+        """Switch tool frames' pose objectives on or off for the IK and TrajOpt solvers.
+
+        A frame switched off still has to be given a pose in every goal (all tool frames are),
+        but that pose is ignored: no cost, no gradient, no convergence or tolerance check,
+        terminal and path alike, including under waypoint tracking. Frames not named keep their
+        state. In place: no CUDA-graph recapture.
+        """
+        disabled = set(getattr(self, "_tool_frames_disabled", ()))
+        for frame, on in enabled.items():
+            if frame not in self.kinematics.tool_frames:
+                log_and_raise(f"unknown tool frame {frame!r}")
+            (disabled.discard if on else disabled.add)(frame)
+        self._tool_frames_disabled = frozenset(disabled)
+        for rollout in self._ik_and_trajopt_rollouts():
+            for cost in rollout.get_cost_component_by_name("tool_pose"):
+                if cost is None:
+                    continue
+                cost.set_link_enabled(torch.tensor(
+                    [frame not in disabled for frame in cost.tool_frames],
+                    device=cost._link_enabled.device, dtype=cost._link_enabled.dtype))
+
+    def set_posture_target(
+        self,
+        dof_weight: Optional[torch.Tensor] = None,
+        weight: float = 0.0,
+        non_terminal_weight_factor: float = 0.0,
+    ) -> None:
+        """Pull some joints toward the ``goal_state`` given to plan_pose / plan_pose_waypoints.
+
+        The c-space target term of the IK and TrajOpt cspace costs is
+        ``weight * dof_weight[j] * (q_j - goal_j)**2``: at the IK solution, and on the TrajOpt
+        path with full weight at the last step and ``weight * non_terminal_weight_factor``
+        before it (state-type cspace costs; position-type ones apply it at every step). Joints
+        with ``dof_weight`` 0 are unaffected. The IK solutions get the held joints
+        (``dof_weight`` > 0) at ``goal_state`` exactly, which is only right when those joints
+        move nothing but switched-off tool frames (set_tool_frames_enabled), e.g. an idle arm.
+        Only the optimizer rollouts' term is switched (the
+        metrics rollouts' cspace term is the joint-limit constraint): the other convergence
+        checks, and so the IK ranking by distance to the start, are left as they are (joint-
+        position tracking would also drop ``target_cspace_dist``, which reorders the IK
+        solutions). ``dof_weight=None`` restores the configured weights. In place: no CUDA-graph
+        recapture.
+        """
+        if not hasattr(self, "_posture_saved"):
+            self._posture_saved = {}
+            # Optimizer rollouts only: the metrics rollouts hold "cspace" as the joint-limit
+            # CONSTRAINT, where a target term would read as infeasibility.
+            for rollout in (*self.ik_solver.core.optimizer_rollouts,
+                            *self.trajopt_solver.core.optimizer_rollouts):
+                for cost in rollout.get_cost_component_by_name("cspace"):
+                    if cost is None or id(cost) in self._posture_saved:
+                        continue
+                    cfg = cost.config
+                    self._posture_saved[id(cost)] = (
+                        cost,
+                        cost._cspace_target_weight.clone(),
+                        cfg.cspace_target_weight.clone(),
+                        cfg.cspace_non_terminal_weight_factor.clone(),
+                        cfg.cspace_target_dof_weight.clone(),
+                    )
+        # The IK can return its LM seeds as they are (exit_early), and they know nothing of the
+        # posture: the IK sets the held joints of its solutions to goal_state itself.
+        self.ik_solver.posture_dof_mask = None if dof_weight is None else dof_weight.view(-1) > 0
+        for cost, active0, w0, f0, d0 in self._posture_saved.values():
+            cfg = cost.config
+            if dof_weight is None:
+                cfg.cspace_target_weight.copy_(w0)
+                cfg.cspace_non_terminal_weight_factor.copy_(f0)
+                cfg.cspace_target_dof_weight.copy_(d0)
+                cost._cspace_target_weight.copy_(active0)
+            else:
+                cfg.cspace_target_weight.fill_(weight)
+                cfg.cspace_non_terminal_weight_factor.fill_(non_terminal_weight_factor)
+                cfg.cspace_target_dof_weight.copy_(dof_weight.view(-1))
+                cost.enable_cspace_target()
 
     def update_tool_relative_transform_criteria(
         self,
